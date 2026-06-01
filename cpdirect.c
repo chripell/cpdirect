@@ -337,6 +337,12 @@ int copy_file(const char *src, const char *dest, const Options *opts) {
         }
     }
 
+    if (result == 0) {
+        if (fsync(dest_fd) < 0) {
+            fprintf(stderr, "cpdirect: warning: fsync failed on '%s': %s\n", dest, strerror(errno));
+        }
+    }
+
     free(src_buf);
     if (dest_buf) free(dest_buf);
     close(src_fd);

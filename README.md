@@ -23,6 +23,7 @@ Linux direct I/O imposes strict alignment rules. The system calls `read(2)` and 
 * **Aligned Buffers**: Memory buffers are allocated using `posix_memalign`, aligned to 4096-byte boundaries.
 * **Offset Alignment**: Operations are tracked in multiples of the user-selected block size (which is rounded to a multiple of 4096 bytes).
 * **Final Chunk Padding**: If the final chunk of a file does not align to the block boundary (e.g. a 5,000-byte file), `cpdirect` rounds the write size up to the next block multiple (8,192 bytes), pads the trailing buffer space with zeros, performs the aligned `O_DIRECT` write, and subsequently uses `ftruncate(2)` to restore the file to its exact original size. This ensures strict direct I/O compatibility while preserving exact file sizes.
+* **Data and Metadata Flushing**: Although `O_DIRECT` bypasses the OS page cache, it does not guarantee that the storage hardware's internal volatile caches are flushed, nor does it guarantee that filesystem metadata (such as timestamps, file sizes, or permissions) are written persistently. To ensure full data persistence, `cpdirect` calls `fsync(2)` on the destination file descriptor after the copying, truncation, and attribute preservation are complete, making sure all data and metadata are committed to physical storage.
 
 ---
 
