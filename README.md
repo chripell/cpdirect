@@ -24,6 +24,26 @@ system caches.
 * Rereading the destination file guarantees a real hardware read from the
   physical disk, rather than a cache hit.
 
+### Two-Pass Verification Architecture
+When checking is enabled (`-c` or `-C`), `cpdirect` operates in two separate
+passes to bypass not only the operating system page cache, but also the storage
+hardware's internal volatile write caches:
+1. **Pass 1 (Write & Hash)**: Reads the entire source file block-by-block,
+   writing to the destination using `O_DIRECT` and accumulating SHA-256 hashes
+   of each block in memory. Memory usage for hashes is negligible (approx. 16MB
+   per 1 Terabyte of data copied at 2MB chunks).
+2. **Flush**: Calls `ftruncate(2)` to set the exact file size, preserves
+   attributes (if `-a` is specified), and invokes `fsync(2)` to commit all
+   metadata and force the hardware controller to flush all volatile caches to
+   non-volatile physical storage media.
+3. **Pass 2 (Read & Verify)**: Traverses the destination file, rereads blocks
+   using `O_DIRECT` (which now guarantees reading directly from persistent physical
+   media), computes SHA-256 hashes, and compares them with the memory hashes.
+4. **Correction Mechanics**: If a block fails verification in Pass 2 and `-C`
+   is enabled, `cpdirect` seeks back and rereads the original block from the
+   source file (`src_fd`), rewrites it, calls `fsync(2)`, and rechecks it,
+   preserving a near-zero memory footprint.
+
 ### Sector Alignment Constraints
 Linux direct I/O imposes strict alignment rules. The system calls `read(2)` and
 `write(2)` under `O_DIRECT` will fail with `EINVAL` unless:
@@ -81,20 +101,20 @@ Set the buffer chunk size for each read, write, and check operation.
   nearest multiple of 4096 bytes to ensure direct I/O compatibility.
 
 ### `-c`
-Enable chunk-level data integrity verification.
+Enable chunk-level data integrity verification via the Two-Pass architecture.
 * **How it works**: For each copied chunk, `cpdirect` calculates a SHA-256 hash
-  of the source data in memory. After writing the block to the destination, it
-  rereads the block from the disk using direct I/O (guaranteeing a physical
-  disk read rather than page cache retrieval), computes the hash of the reread
-  data, and compares the hashes.
-* **Behavior on Failure**: If a hash mismatch is detected, copying halts
+  of the source data in memory in Pass 1. After completing the file copy and
+  invoking `fsync(2)`, Pass 2 is executed to reread the blocks via direct I/O,
+  compute their hashes, and compare them with the memory hashes.
+* **Behavior on Failure**: If a hash mismatch is detected, verification halts
   immediately, and a verification error is printed.
 
 ### `-C`
 Enable automatic write correction (implies `-c`).
 * **How it works**: Operates similarly to `-c`, but if a hash mismatch is
-  detected on reread, instead of failing immediately, `cpdirect` rewrites the
-  chunk and rechecks it.
+  detected on reread in Pass 2, instead of failing immediately, `cpdirect` seeks
+  back to reread the specific original block from the source file (`src_fd`),
+  rewrites it, calls `fsync(2)`, and verifies it again.
 * **Retry Limit**: Up to `5` write-and-verify attempts are performed per block.
   If the block cannot be successfully written and verified after 5 retries, the
   copy operation fails.

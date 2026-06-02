@@ -171,6 +171,7 @@ int copy_file(const char *src, const char *dest, const Options *opts) {
 
     uint8_t *src_buf = NULL;
     uint8_t *dest_buf = NULL;
+    uint8_t (*hashes)[32] = NULL;
 
     if (posix_memalign((void **)&src_buf, 4096, opts->chunk_size) != 0) {
         fprintf(stderr, "cpdirect: memory allocation failed for src_buf\n");
@@ -194,16 +195,28 @@ int copy_file(const char *src, const char *dest, const Options *opts) {
     long long total_chunks = (file_size + opts->chunk_size - 1) / opts->chunk_size;
     if (total_chunks == 0) total_chunks = 1;
 
+    if (opts->check_hash || opts->correct_errors) {
+        hashes = calloc(total_chunks, 32);
+        if (!hashes) {
+            fprintf(stderr, "cpdirect: memory allocation failed for hashes\n");
+            if (dest_buf) free(dest_buf);
+            free(src_buf);
+            close(src_fd);
+            close(dest_fd);
+            return -1;
+        }
+    }
+
     int result = 0;
 
+    // --- PASS 1: Write and Hash ---
     while (off < file_size || (file_size == 0 && off == 0)) {
         long long rem = file_size - off;
         long long curr_chunk = (rem > opts->chunk_size) ? opts->chunk_size : rem;
 
-        // Round up read/write size to a multiple of 4096 bytes
         long long write_size = ((curr_chunk + 4095) / 4096) * 4096;
         if (write_size == 0) {
-            write_size = 4096; // Minimum block size to satisfy O_DIRECT even for 0-byte reads/writes
+            write_size = 4096;
         }
 
         if (opts->verbose) {
@@ -213,7 +226,6 @@ int copy_file(const char *src, const char *dest, const Options *opts) {
             fflush(stdout);
         }
 
-        // For 0-byte files, we don't actually read or write chunks
         if (file_size > 0) {
             ssize_t bytes_read = pread(src_fd, src_buf, write_size, off);
             if (bytes_read < 0) {
@@ -226,84 +238,31 @@ int copy_file(const char *src, const char *dest, const Options *opts) {
                 memset(src_buf + bytes_read, 0, write_size - bytes_read);
             }
 
-            uint8_t src_hash[32];
-            if (opts->check_hash || opts->correct_errors) {
+            if (hashes) {
+                long long chunk_idx = off / opts->chunk_size;
                 SHA256_CTX ctx;
                 sha256_init(&ctx);
                 sha256_update(&ctx, src_buf, curr_chunk);
-                sha256_final(&ctx, src_hash);
+                sha256_final(&ctx, hashes[chunk_idx]);
             }
 
-            int write_success = 0;
-            int retries = 0;
-            int max_retries = opts->correct_errors ? 5 : 0;
-
-            while (retries <= max_retries) {
-                int corrupt_this = should_corrupt_once();
-                if (corrupt_this) {
-                    src_buf[0] ^= 0xFF;
-                }
-
-                ssize_t bytes_written = pwrite(dest_fd, src_buf, write_size, off);
-
-                if (corrupt_this) {
-                    src_buf[0] ^= 0xFF;
-                }
-
-                if (bytes_written != (ssize_t)write_size) {
-                    fprintf(stderr, "\ncpdirect: error writing to '%s' at offset %lld: %s\n", dest, off, strerror(errno));
-                    result = -1;
-                    break;
-                }
-
-                if (opts->check_hash || opts->correct_errors) {
-                    ssize_t bytes_reread = pread(dest_fd, dest_buf, write_size, off);
-                    if (bytes_reread < 0) {
-                        fprintf(stderr, "\ncpdirect: error rereading from '%s' at offset %lld for verification: %s\n", dest, off, strerror(errno));
-                        result = -1;
-                        break;
-                    }
-
-                    uint8_t dest_hash[32];
-                    SHA256_CTX ctx;
-                    sha256_init(&ctx);
-                    sha256_update(&ctx, dest_buf, curr_chunk);
-                    sha256_final(&ctx, dest_hash);
-
-                    if (memcmp(src_hash, dest_hash, 32) == 0) {
-                        write_success = 1;
-                        break;
-                    } else {
-                        if (opts->correct_errors) {
-                            retries++;
-                            if (retries <= max_retries) {
-                                if (opts->verbose) {
-                                    fprintf(stderr, "\ncpdirect: hash mismatch in '%s' at offset %lld. Retrying write (attempt %d/%d)...\n", 
-                                            dest, off, retries, max_retries);
-                                }
-                            } else {
-                                fprintf(stderr, "\ncpdirect: hash mismatch in '%s' at offset %lld. Write failed after %d retries.\n", 
-                                        dest, off, max_retries);
-                                result = -1;
-                            }
-                        } else {
-                            fprintf(stderr, "\ncpdirect: hash mismatch in '%s' at offset %lld. Verification failed.\n", 
-                                    dest, off);
-                            result = -1;
-                            break;
-                        }
-                    }
-                } else {
-                    write_success = 1;
-                    break;
-                }
+            int corrupt_this = should_corrupt_once();
+            if (corrupt_this) {
+                src_buf[0] ^= 0xFF;
             }
 
-            if (result < 0 || !write_success) {
+            ssize_t bytes_written = pwrite(dest_fd, src_buf, write_size, off);
+
+            if (corrupt_this) {
+                src_buf[0] ^= 0xFF;
+            }
+
+            if (bytes_written != (ssize_t)write_size) {
+                fprintf(stderr, "\ncpdirect: error writing to '%s' at offset %lld: %s\n", dest, off, strerror(errno));
+                result = -1;
                 break;
             }
         } else {
-            // For 0-byte files, break immediately
             break;
         }
 
@@ -314,6 +273,7 @@ int copy_file(const char *src, const char *dest, const Options *opts) {
         printf("\n");
     }
 
+    // --- Apply ftruncate & preserve attributes ---
     if (result == 0) {
         if (ftruncate(dest_fd, file_size) < 0) {
             fprintf(stderr, "cpdirect: warning: ftruncate failed on '%s': %s\n", dest, strerror(errno));
@@ -337,11 +297,110 @@ int copy_file(const char *src, const char *dest, const Options *opts) {
         }
     }
 
+    // --- Call fsync to flush physical hardware write caches ---
     if (result == 0) {
         if (fsync(dest_fd) < 0) {
             fprintf(stderr, "cpdirect: warning: fsync failed on '%s': %s\n", dest, strerror(errno));
         }
     }
+
+    // --- PASS 2: Reread and Verify ---
+    if (result == 0 && hashes && file_size > 0) {
+        off = 0;
+        while (off < file_size) {
+            long long rem = file_size - off;
+            long long curr_chunk = (rem > opts->chunk_size) ? opts->chunk_size : rem;
+            long long write_size = ((curr_chunk + 4095) / 4096) * 4096;
+            long long chunk_idx = off / opts->chunk_size;
+
+            if (opts->verbose) {
+                int percent = (int)((off + curr_chunk) * 100 / file_size);
+                printf("\rcpdirect: verifying '%s' [chunk %lld/%lld, %d%%]", 
+                       dest, chunk_idx + 1, total_chunks, percent);
+                fflush(stdout);
+            }
+
+            ssize_t bytes_reread = pread(dest_fd, dest_buf, write_size, off);
+            if (bytes_reread < 0) {
+                fprintf(stderr, "\ncpdirect: error rereading from '%s' at offset %lld: %s\n", dest, off, strerror(errno));
+                result = -1;
+                break;
+            }
+
+            uint8_t dest_hash[32];
+            SHA256_CTX ctx;
+            sha256_init(&ctx);
+            sha256_update(&ctx, dest_buf, curr_chunk);
+            sha256_final(&ctx, dest_hash);
+
+            if (memcmp(hashes[chunk_idx], dest_hash, 32) != 0) {
+                if (opts->correct_errors) {
+                    int corrected = 0;
+                    int retries = 0;
+                    int max_retries = 5;
+                    while (retries < max_retries) {
+                        retries++;
+                        if (opts->verbose) {
+                            fprintf(stderr, "\ncpdirect: hash mismatch in '%s' at offset %lld. Rereading from source and retrying write (attempt %d/%d)...\n", 
+                                    dest, off, retries, max_retries);
+                        }
+
+                        ssize_t bytes_read_src = pread(src_fd, src_buf, write_size, off);
+                        if (bytes_read_src < 0) {
+                            fprintf(stderr, "cpdirect: error rereading source '%s' at offset %lld during correction: %s\n", src, off, strerror(errno));
+                            break;
+                        }
+                        if (bytes_read_src < write_size) {
+                            memset(src_buf + bytes_read_src, 0, write_size - bytes_read_src);
+                        }
+
+                        ssize_t bytes_written = pwrite(dest_fd, src_buf, write_size, off);
+                        if (bytes_written != (ssize_t)write_size) {
+                            fprintf(stderr, "cpdirect: error writing to '%s' at offset %lld during correction: %s\n", dest, off, strerror(errno));
+                            break;
+                        }
+
+                        if (fsync(dest_fd) < 0) {
+                            fprintf(stderr, "cpdirect: warning: fsync failed during correction on '%s': %s\n", dest, strerror(errno));
+                        }
+
+                        ssize_t bytes_reread2 = pread(dest_fd, dest_buf, write_size, off);
+                        if (bytes_reread2 < 0) {
+                            fprintf(stderr, "cpdirect: error rereading destination '%s' at offset %lld during correction: %s\n", dest, off, strerror(errno));
+                            break;
+                        }
+
+                        uint8_t dest_hash2[32];
+                        sha256_init(&ctx);
+                        sha256_update(&ctx, dest_buf, curr_chunk);
+                        sha256_final(&ctx, dest_hash2);
+
+                        if (memcmp(hashes[chunk_idx], dest_hash2, 32) == 0) {
+                            corrected = 1;
+                            break;
+                        }
+                    }
+                    if (!corrected) {
+                        fprintf(stderr, "\ncpdirect: hash mismatch in '%s' at offset %lld. Correction failed after %d attempts.\n", dest, off, max_retries);
+                        result = -1;
+                        break;
+                    }
+                } else {
+                    fprintf(stderr, "\ncpdirect: hash mismatch in '%s' at offset %lld. Verification failed.\n", dest, off);
+                    result = -1;
+                    break;
+                }
+            }
+
+            off += curr_chunk;
+        }
+
+        if (opts->verbose && result == 0) {
+            printf("\n");
+        }
+    }
+
+    if (hashes) free(hashes);
 
     free(src_buf);
     if (dest_buf) free(dest_buf);
