@@ -176,4 +176,37 @@ assert_files_equal "$src1" "$multi_dest_dir/multi1.txt"
 assert_files_equal "$src2" "$multi_dest_dir/multi2.txt"
 echo -e "${GREEN}Test 7 Passed: Multiple source files copied to destination directory successfully.${NC}"
 
+echo -e "\n--- Test 8: Ctrl-C Interruption and Deletion ---"
+src="$TEST_DIR/ctrlc_src.bin"
+dest1="$TEST_DIR/ctrlc_dest1.bin"
+dest2="$TEST_DIR/ctrlc_dest2.bin"
+
+# Create a 100MB source file to ensure copying takes enough time
+dd if=/dev/zero of="$src" bs=1M count=100 status=none
+
+echo "Testing Ctrl-C with 'y' (delete file)..."
+(sleep 0.2; pkill -INT -x cpdirect; echo "y") | $CPDIRECT "$src" "$dest1" -b 4K || true
+
+sleep 0.3
+
+if [ -f "$dest1" ]; then
+    echo -e "${RED}FAIL: dest1 still exists after Ctrl-C + 'y'!${NC}"
+    exit 1
+else
+    echo "Success: dest1 was deleted on Ctrl-C + 'y'."
+fi
+
+echo "Testing Ctrl-C with 'n' (keep file)..."
+(sleep 0.2; pkill -INT -x cpdirect; echo "n") | $CPDIRECT "$src" "$dest2" -b 4K || true
+
+sleep 0.3
+
+if [ ! -f "$dest2" ]; then
+    echo -e "${RED}FAIL: dest2 does not exist after Ctrl-C + 'n'!${NC}"
+    exit 1
+else
+    echo "Success: dest2 was kept on Ctrl-C + 'n'."
+fi
+echo -e "${GREEN}Test 8 Passed: Ctrl-C handler works correctly.${NC}"
+
 echo -e "\n${GREEN}ALL TESTS PASSED SUCCESSFULLY!${NC}"

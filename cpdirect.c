@@ -10,7 +10,43 @@
 #include <libgen.h>
 #include <utime.h>
 #include <sys/time.h>
+#include <signal.h>
 #include "sha256.h"
+
+static volatile const char *g_current_dest = NULL;
+
+static size_t safe_strlen(const char *s) {
+    size_t len = 0;
+    while (s && s[len]) {
+        len++;
+    }
+    return len;
+}
+
+static void sigint_handler(int sig) {
+    (void)sig;
+    if (g_current_dest) {
+        const char *msg1 = "\ncpdirect: Copy interrupted. Delete partially copied file '";
+        write(STDERR_FILENO, msg1, safe_strlen(msg1));
+        write(STDERR_FILENO, (const char *)g_current_dest, safe_strlen((const char *)g_current_dest));
+        const char *msg2 = "'? (y/N): ";
+        write(STDERR_FILENO, msg2, safe_strlen(msg2));
+        
+        char buf[128];
+        ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+        if (n > 0 && (buf[0] == 'y' || buf[0] == 'Y')) {
+            unlink((const char *)g_current_dest);
+            const char *deleted_msg = "File deleted.\n";
+            write(STDERR_FILENO, deleted_msg, safe_strlen(deleted_msg));
+        } else {
+            const char *kept_msg = "File kept.\n";
+            write(STDERR_FILENO, kept_msg, safe_strlen(kept_msg));
+        }
+    }
+    signal(SIGINT, SIG_DFL);
+    raise(SIGINT);
+}
+
 
 typedef struct {
     long long chunk_size;
@@ -169,6 +205,8 @@ int copy_file(const char *src, const char *dest, const Options *opts) {
         return -1;
     }
 
+    g_current_dest = dest;
+
     uint8_t *src_buf = NULL;
     uint8_t *dest_buf = NULL;
     uint8_t (*hashes)[32] = NULL;
@@ -177,6 +215,7 @@ int copy_file(const char *src, const char *dest, const Options *opts) {
         fprintf(stderr, "cpdirect: memory allocation failed for src_buf\n");
         close(src_fd);
         close(dest_fd);
+        g_current_dest = NULL;
         return -1;
     }
 
@@ -186,6 +225,7 @@ int copy_file(const char *src, const char *dest, const Options *opts) {
             free(src_buf);
             close(src_fd);
             close(dest_fd);
+            g_current_dest = NULL;
             return -1;
         }
     }
@@ -203,6 +243,7 @@ int copy_file(const char *src, const char *dest, const Options *opts) {
             free(src_buf);
             close(src_fd);
             close(dest_fd);
+            g_current_dest = NULL;
             return -1;
         }
     }
@@ -407,6 +448,7 @@ int copy_file(const char *src, const char *dest, const Options *opts) {
     close(src_fd);
     close(dest_fd);
 
+    g_current_dest = NULL;
     return result;
 }
 
@@ -477,6 +519,14 @@ int copy_recursive(const char *src, const char *dest, const Options *opts) {
 }
 
 int main(int argc, char *argv[]) {
+    struct sigaction sa;
+    sa.sa_handler = sigint_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    if (sigaction(SIGINT, &sa, NULL) < 0) {
+        fprintf(stderr, "cpdirect: warning: failed to setup signal handler: %s\n", strerror(errno));
+    }
+
     int opt;
     Options opts = {
         .chunk_size = 2 * 1024 * 1024,

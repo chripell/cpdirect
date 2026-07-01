@@ -44,6 +44,18 @@ hardware's internal volatile write caches:
    source file (`src_fd`), rewrites it, calls `fsync(2)`, and rechecks it,
    preserving a near-zero memory footprint.
 
+### Interrupt (Ctrl-C) Handling
+If the copy process is interrupted by the user pressing `Ctrl-C` (delivering
+`SIGINT`):
+* `cpdirect` intercepts the signal using an async-signal-safe signal handler.
+* If a file copy is actively in progress, `cpdirect` prints a prompt asking if the
+  user wants to delete the partially copied or unverified destination file:
+  `cpdirect: Copy interrupted. Delete partially copied file '<dest>'? (y/N): `
+* If the user responds with `y` or `Y` (followed by Enter), the partial file is
+  unlinked immediately. Otherwise, the file remains on disk.
+* The program then restores the default SIGINT handler and re-raises `SIGINT`
+  to exit cleanly, ensuring correct shell exit status (e.g., status 130).
+
 ### Sector Alignment Constraints
 Linux direct I/O imposes strict alignment rules. The system calls `read(2)` and
 `write(2)` under `O_DIRECT` will fail with `EINVAL` unless:
