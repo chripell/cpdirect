@@ -10,6 +10,7 @@
 #include <libgen.h>
 #include <utime.h>
 #include <sys/time.h>
+#include <time.h>
 #include <signal.h>
 #include "sha256.h"
 
@@ -57,6 +58,191 @@ typedef struct {
     int recursive;       // -r
 } Options;
 
+typedef struct {
+    long long total_files;         // Total regular files discovered by pre-scan
+    long long total_write_bytes;   // Total bytes to write across all sources (Pass 1)
+    long long write_done_bytes;    // Bytes written so far (Pass 1)
+    long long total_verify_bytes;  // Total bytes to verify across all sources (Pass 2; 0 if !check_hash)
+    long long verify_done_bytes;   // Bytes verified so far (Pass 2)
+    double overall_start_time;     // CLOCK_MONOTONIC timestamp when copying begins
+    double verify_elapsed_sec;     // Accumulated duration of completed Pass 2 runs
+    int is_tty;                    // isatty(STDOUT_FILENO)
+} ProgressState;
+
+static double get_monotonic_time(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0) {
+        return 0.0;
+    }
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static void format_eta(double seconds, char *buf, size_t buf_size) {
+    if (seconds < 0.0) {
+        snprintf(buf, buf_size, "--:--");
+        return;
+    }
+    if (seconds > 35999999.0) {
+        seconds = 35999999.0;
+    }
+    long long total_secs = (long long)(seconds + 0.5);
+    long long hours = total_secs / 3600;
+    long long mins = (total_secs % 3600) / 60;
+    long long secs = total_secs % 60;
+    if (hours > 0) {
+        snprintf(buf, buf_size, "%lld:%02lld:%02lld", hours, mins, secs);
+    } else {
+        snprintf(buf, buf_size, "%02lld:%02lld", mins, secs);
+    }
+}
+
+static double compute_file_eta(long long done_bytes, long long total_bytes, double elapsed_sec) {
+    long long rem = (total_bytes > done_bytes) ? (total_bytes - done_bytes) : 0;
+    if (rem == 0) {
+        return 0.0;
+    }
+    if (done_bytes <= 0 || elapsed_sec < 1e-6) {
+        return -1.0;
+    }
+    return (double)rem / ((double)done_bytes / elapsed_sec);
+}
+
+static double compute_total_eta(const ProgressState *progress, double now, double curr_pass2_elapsed) {
+    if (!progress) {
+        return -1.0;
+    }
+    long long rem_write = (progress->total_write_bytes > progress->write_done_bytes)
+                              ? (progress->total_write_bytes - progress->write_done_bytes)
+                              : 0;
+    long long rem_verify = (progress->total_verify_bytes > progress->verify_done_bytes)
+                               ? (progress->total_verify_bytes - progress->verify_done_bytes)
+                               : 0;
+    if (rem_write == 0 && rem_verify == 0) {
+        return 0.0;
+    }
+
+    double total_elapsed = now - progress->overall_start_time;
+    if (total_elapsed < 0.0) total_elapsed = 0.0;
+
+    double verify_elapsed = progress->verify_elapsed_sec + curr_pass2_elapsed;
+    if (verify_elapsed < 0.0) verify_elapsed = 0.0;
+
+    double write_elapsed = total_elapsed - verify_elapsed;
+    if (write_elapsed < 0.0) write_elapsed = 0.0;
+
+    double write_rate = (progress->write_done_bytes > 0 && write_elapsed >= 1e-6)
+                            ? ((double)progress->write_done_bytes / write_elapsed)
+                            : 0.0;
+    double verify_rate = (progress->verify_done_bytes > 0 && verify_elapsed >= 1e-6)
+                             ? ((double)progress->verify_done_bytes / verify_elapsed)
+                             : 0.0;
+
+    double eta = 0.0;
+    if (rem_write > 0) {
+        if (write_rate <= 0.0) {
+            return -1.0;
+        }
+        eta += (double)rem_write / write_rate;
+    }
+    if (rem_verify > 0) {
+        double eff_verify_rate = (verify_rate > 0.0) ? verify_rate : write_rate;
+        if (eff_verify_rate <= 0.0) {
+            return -1.0;
+        }
+        eta += (double)rem_verify / eff_verify_rate;
+    }
+    return eta;
+}
+
+static void progress_skip_bytes(ProgressState *progress, long long skipped_write, long long skipped_verify) {
+    if (!progress) {
+        return;
+    }
+    if (skipped_write > 0) {
+        progress->total_write_bytes -= skipped_write;
+        if (progress->total_write_bytes < progress->write_done_bytes) {
+            progress->total_write_bytes = progress->write_done_bytes;
+        }
+    }
+    if (skipped_verify > 0) {
+        progress->total_verify_bytes -= skipped_verify;
+        if (progress->total_verify_bytes < progress->verify_done_bytes) {
+            progress->total_verify_bytes = progress->verify_done_bytes;
+        }
+    }
+}
+
+static void print_progress(const char *src, const char *dest, int verifying,
+                           long long chunk_num, long long total_chunks, int percent,
+                           double file_eta, const ProgressState *progress,
+                           double now, double curr_pass2_elapsed) {
+    char file_eta_str[32];
+    format_eta(file_eta, file_eta_str, sizeof(file_eta_str));
+
+    int show_total = (progress && progress->total_files > 1);
+    char total_eta_str[32];
+    if (show_total) {
+        double total_eta = compute_total_eta(progress, now, curr_pass2_elapsed);
+        format_eta(total_eta, total_eta_str, sizeof(total_eta_str));
+    }
+
+    if (!verifying) {
+        if (show_total) {
+            printf("\rcpdirect: '%s' -> '%s' [chunk %lld/%lld, %d%%, ETA %s, total ETA %s]",
+                   src, dest, chunk_num, total_chunks, percent, file_eta_str, total_eta_str);
+        } else {
+            printf("\rcpdirect: '%s' -> '%s' [chunk %lld/%lld, %d%%, ETA %s]",
+                   src, dest, chunk_num, total_chunks, percent, file_eta_str);
+        }
+    } else {
+        if (show_total) {
+            printf("\rcpdirect: verifying '%s' [chunk %lld/%lld, %d%%, ETA %s, total ETA %s]",
+                   dest, chunk_num, total_chunks, percent, file_eta_str, total_eta_str);
+        } else {
+            printf("\rcpdirect: verifying '%s' [chunk %lld/%lld, %d%%, ETA %s]",
+                   dest, chunk_num, total_chunks, percent, file_eta_str);
+        }
+    }
+
+    if (progress && progress->is_tty) {
+        fputs("\033[K", stdout);
+    }
+    fflush(stdout);
+}
+
+static void scan_path(const char *path, const Options *opts, ProgressState *progress) {
+    struct stat st;
+    if (lstat(path, &st) < 0) {
+        return;
+    }
+
+    if (S_ISREG(st.st_mode)) {
+        progress->total_files++;
+        progress->total_write_bytes += st.st_size;
+        if (opts->check_hash) {
+            progress->total_verify_bytes += st.st_size;
+        }
+    } else if (S_ISDIR(st.st_mode) && opts->recursive) {
+        DIR *dir = opendir(path);
+        if (!dir) {
+            return;
+        }
+        struct dirent *entry;
+        while ((entry = readdir(dir)) != NULL) {
+            if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+                continue;
+            }
+            char next_path[8192];
+            int n = snprintf(next_path, sizeof(next_path), "%s/%s", path, entry->d_name);
+            if (n < 0 || (size_t)n >= sizeof(next_path)) {
+                continue;
+            }
+            scan_path(next_path, opts, progress);
+        }
+        closedir(dir);
+    }
+}
+
 static int should_corrupt_once(void) {
     static int already_corrupted = 0;
     const char *env = getenv("CPDIRECT_TEST_CORRUPT");
@@ -95,9 +281,9 @@ static void strip_trailing_slashes(char *path) {
     }
 }
 
-int copy_recursive(const char *src, const char *dest, const Options *opts);
+int copy_recursive(const char *src, const char *dest, const Options *opts, ProgressState *progress);
 
-int copy_file(const char *src, const char *dest, const Options *opts) {
+int copy_file(const char *src, const char *dest, const Options *opts, ProgressState *progress) {
     struct stat src_stat;
     if (lstat(src, &src_stat) < 0) {
         fprintf(stderr, "cpdirect: cannot stat '%s': %s\n", src, strerror(errno));
@@ -109,7 +295,7 @@ int copy_file(const char *src, const char *dest, const Options *opts) {
             fprintf(stderr, "cpdirect: -r not specified; omitting directory '%s'\n", src);
             return -1;
         }
-        return copy_recursive(src, dest, opts);
+        return copy_recursive(src, dest, opts, progress);
     }
 
     // Handle symlinks
@@ -195,6 +381,7 @@ int copy_file(const char *src, const char *dest, const Options *opts) {
     int src_fd = open(src, O_RDONLY | O_DIRECT);
     if (src_fd < 0) {
         fprintf(stderr, "cpdirect: cannot open source file '%s' with O_DIRECT: %s. Direct I/O might not be supported.\n", src, strerror(errno));
+        progress_skip_bytes(progress, src_stat.st_size, opts->check_hash ? src_stat.st_size : 0);
         return -1;
     }
 
@@ -202,6 +389,7 @@ int copy_file(const char *src, const char *dest, const Options *opts) {
     if (dest_fd < 0) {
         fprintf(stderr, "cpdirect: cannot open destination file '%s' with O_DIRECT: %s. Direct I/O might not be supported.\n", dest, strerror(errno));
         close(src_fd);
+        progress_skip_bytes(progress, src_stat.st_size, opts->check_hash ? src_stat.st_size : 0);
         return -1;
     }
 
@@ -216,6 +404,7 @@ int copy_file(const char *src, const char *dest, const Options *opts) {
         close(src_fd);
         close(dest_fd);
         g_current_dest = NULL;
+        progress_skip_bytes(progress, src_stat.st_size, opts->check_hash ? src_stat.st_size : 0);
         return -1;
     }
 
@@ -226,6 +415,7 @@ int copy_file(const char *src, const char *dest, const Options *opts) {
             close(src_fd);
             close(dest_fd);
             g_current_dest = NULL;
+            progress_skip_bytes(progress, src_stat.st_size, opts->check_hash ? src_stat.st_size : 0);
             return -1;
         }
     }
@@ -244,6 +434,7 @@ int copy_file(const char *src, const char *dest, const Options *opts) {
             close(src_fd);
             close(dest_fd);
             g_current_dest = NULL;
+            progress_skip_bytes(progress, src_stat.st_size, opts->check_hash ? src_stat.st_size : 0);
             return -1;
         }
     }
@@ -251,7 +442,16 @@ int copy_file(const char *src, const char *dest, const Options *opts) {
     int result = 0;
 
     // --- PASS 1: Write and Hash ---
-    while (off < file_size || (file_size == 0 && off == 0)) {
+    double pass1_start = opts->verbose ? get_monotonic_time() : 0.0;
+    if (opts->verbose) {
+        if (file_size == 0) {
+            print_progress(src, dest, 0, 1, 1, 100, 0.0, progress, pass1_start, 0.0);
+        } else {
+            print_progress(src, dest, 0, 1, total_chunks, 0, -1.0, progress, pass1_start, 0.0);
+        }
+    }
+
+    while (off < file_size) {
         long long rem = file_size - off;
         long long curr_chunk = (rem > opts->chunk_size) ? opts->chunk_size : rem;
 
@@ -260,54 +460,58 @@ int copy_file(const char *src, const char *dest, const Options *opts) {
             write_size = 4096;
         }
 
-        if (opts->verbose) {
-            int percent = (file_size > 0) ? (int)((off + curr_chunk) * 100 / file_size) : 100;
-            printf("\rcpdirect: '%s' -> '%s' [chunk %lld/%lld, %d%%]", 
-                   src, dest, (off / opts->chunk_size) + 1, total_chunks, percent);
-            fflush(stdout);
-        }
-
-        if (file_size > 0) {
-            ssize_t bytes_read = pread(src_fd, src_buf, write_size, off);
-            if (bytes_read < 0) {
-                fprintf(stderr, "\ncpdirect: error reading '%s' at offset %lld: %s\n", src, off, strerror(errno));
-                result = -1;
-                break;
-            }
-
-            if (bytes_read < write_size) {
-                memset(src_buf + bytes_read, 0, write_size - bytes_read);
-            }
-
-            if (hashes) {
-                long long chunk_idx = off / opts->chunk_size;
-                SHA256_CTX ctx;
-                sha256_init(&ctx);
-                sha256_update(&ctx, src_buf, curr_chunk);
-                sha256_final(&ctx, hashes[chunk_idx]);
-            }
-
-            int corrupt_this = should_corrupt_once();
-            if (corrupt_this) {
-                src_buf[0] ^= 0xFF;
-            }
-
-            ssize_t bytes_written = pwrite(dest_fd, src_buf, write_size, off);
-
-            if (corrupt_this) {
-                src_buf[0] ^= 0xFF;
-            }
-
-            if (bytes_written != (ssize_t)write_size) {
-                fprintf(stderr, "\ncpdirect: error writing to '%s' at offset %lld: %s\n", dest, off, strerror(errno));
-                result = -1;
-                break;
-            }
-        } else {
+        ssize_t bytes_read = pread(src_fd, src_buf, write_size, off);
+        if (bytes_read < 0) {
+            fprintf(stderr, "\ncpdirect: error reading '%s' at offset %lld: %s\n", src, off, strerror(errno));
+            result = -1;
             break;
         }
 
+        if (bytes_read < write_size) {
+            memset(src_buf + bytes_read, 0, write_size - bytes_read);
+        }
+
+        if (hashes) {
+            long long chunk_idx = off / opts->chunk_size;
+            SHA256_CTX ctx;
+            sha256_init(&ctx);
+            sha256_update(&ctx, src_buf, curr_chunk);
+            sha256_final(&ctx, hashes[chunk_idx]);
+        }
+
+        int corrupt_this = should_corrupt_once();
+        if (corrupt_this) {
+            src_buf[0] ^= 0xFF;
+        }
+
+        ssize_t bytes_written = pwrite(dest_fd, src_buf, write_size, off);
+
+        if (corrupt_this) {
+            src_buf[0] ^= 0xFF;
+        }
+
+        if (bytes_written != (ssize_t)write_size) {
+            fprintf(stderr, "\ncpdirect: error writing to '%s' at offset %lld: %s\n", dest, off, strerror(errno));
+            result = -1;
+            break;
+        }
+
+        long long chunk_num = (off / opts->chunk_size) + 1;
         off += curr_chunk;
+        if (progress) {
+            progress->write_done_bytes += curr_chunk;
+        }
+
+        if (opts->verbose) {
+            double now = get_monotonic_time();
+            int percent = (off >= file_size) ? 100 : (int)((double)off * 100.0 / (double)file_size);
+            double file_eta = compute_file_eta(off, file_size, now - pass1_start);
+            print_progress(src, dest, 0, chunk_num, total_chunks, percent, file_eta, progress, now, 0.0);
+        }
+    }
+
+    if (result != 0) {
+        progress_skip_bytes(progress, file_size - off, opts->check_hash ? file_size : 0);
     }
 
     if (opts->verbose && result == 0) {
@@ -347,19 +551,16 @@ int copy_file(const char *src, const char *dest, const Options *opts) {
 
     // --- PASS 2: Reread and Verify ---
     if (result == 0 && hashes && file_size > 0) {
+        double pass2_start = opts->verbose ? get_monotonic_time() : 0.0;
+        if (opts->verbose) {
+            print_progress(src, dest, 1, 1, total_chunks, 0, -1.0, progress, pass2_start, 0.0);
+        }
         off = 0;
         while (off < file_size) {
             long long rem = file_size - off;
             long long curr_chunk = (rem > opts->chunk_size) ? opts->chunk_size : rem;
             long long write_size = ((curr_chunk + 4095) / 4096) * 4096;
             long long chunk_idx = off / opts->chunk_size;
-
-            if (opts->verbose) {
-                int percent = (int)((off + curr_chunk) * 100 / file_size);
-                printf("\rcpdirect: verifying '%s' [chunk %lld/%lld, %d%%]", 
-                       dest, chunk_idx + 1, total_chunks, percent);
-                fflush(stdout);
-            }
 
             ssize_t bytes_reread = pread(dest_fd, dest_buf, write_size, off);
             if (bytes_reread < 0) {
@@ -434,6 +635,23 @@ int copy_file(const char *src, const char *dest, const Options *opts) {
             }
 
             off += curr_chunk;
+            if (progress) {
+                progress->verify_done_bytes += curr_chunk;
+            }
+            if (opts->verbose) {
+                double now = get_monotonic_time();
+                double curr_pass2_elapsed = now - pass2_start;
+                int percent = (off >= file_size) ? 100 : (int)((double)off * 100.0 / (double)file_size);
+                double file_eta = compute_file_eta(off, file_size, curr_pass2_elapsed);
+                print_progress(src, dest, 1, chunk_idx + 1, total_chunks, percent, file_eta, progress, now, curr_pass2_elapsed);
+            }
+        }
+
+        if (progress && opts->verbose) {
+            progress->verify_elapsed_sec += (get_monotonic_time() - pass2_start);
+        }
+        if (result != 0) {
+            progress_skip_bytes(progress, 0, file_size - off);
         }
 
         if (opts->verbose && result == 0) {
@@ -452,7 +670,7 @@ int copy_file(const char *src, const char *dest, const Options *opts) {
     return result;
 }
 
-int copy_recursive(const char *src, const char *dest, const Options *opts) {
+int copy_recursive(const char *src, const char *dest, const Options *opts, ProgressState *progress) {
     struct stat src_stat;
     if (lstat(src, &src_stat) < 0) {
         fprintf(stderr, "cpdirect: cannot stat '%s': %s\n", src, strerror(errno));
@@ -465,11 +683,21 @@ int copy_recursive(const char *src, const char *dest, const Options *opts) {
         if (dest_exists) {
             if (!S_ISDIR(dest_stat.st_mode)) {
                 fprintf(stderr, "cpdirect: cannot overwrite non-directory '%s' with directory '%s'\n", dest, src);
+                if (progress) {
+                    ProgressState sub = {0};
+                    scan_path(src, opts, &sub);
+                    progress_skip_bytes(progress, sub.total_write_bytes, sub.total_verify_bytes);
+                }
                 return -1;
             }
         } else {
             if (mkdir(dest, src_stat.st_mode) < 0) {
                 fprintf(stderr, "cpdirect: cannot create directory '%s': %s\n", dest, strerror(errno));
+                if (progress) {
+                    ProgressState sub = {0};
+                    scan_path(src, opts, &sub);
+                    progress_skip_bytes(progress, sub.total_write_bytes, sub.total_verify_bytes);
+                }
                 return -1;
             }
         }
@@ -477,6 +705,11 @@ int copy_recursive(const char *src, const char *dest, const Options *opts) {
         DIR *dir = opendir(src);
         if (!dir) {
             fprintf(stderr, "cpdirect: cannot open directory '%s': %s\n", src, strerror(errno));
+            if (progress) {
+                ProgressState sub = {0};
+                scan_path(src, opts, &sub);
+                progress_skip_bytes(progress, sub.total_write_bytes, sub.total_verify_bytes);
+            }
             return -1;
         }
 
@@ -492,7 +725,7 @@ int copy_recursive(const char *src, const char *dest, const Options *opts) {
             snprintf(next_src, sizeof(next_src), "%s/%s", src, entry->d_name);
             snprintf(next_dest, sizeof(next_dest), "%s/%s", dest, entry->d_name);
 
-            if (copy_recursive(next_src, next_dest, opts) < 0) {
+            if (copy_recursive(next_src, next_dest, opts, progress) < 0) {
                 result = -1;
             }
         }
@@ -514,7 +747,7 @@ int copy_recursive(const char *src, const char *dest, const Options *opts) {
         }
         return result;
     } else {
-        return copy_file(src, dest, opts);
+        return copy_file(src, dest, opts, progress);
     }
 }
 
@@ -600,10 +833,23 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    for (int i = 0; i < num_sources; ++i) {
+        strip_trailing_slashes(argv[optind + i]);
+    }
+
+    ProgressState progress = {0};
+    if (opts.verbose) {
+        progress.is_tty = isatty(STDOUT_FILENO);
+        for (int i = 0; i < num_sources; ++i) {
+            scan_path(argv[optind + i], &opts, &progress);
+        }
+        progress.overall_start_time = get_monotonic_time();
+    }
+
+    ProgressState *prog_ptr = opts.verbose ? &progress : NULL;
     int exit_code = 0;
     for (int i = 0; i < num_sources; ++i) {
         char *src = argv[optind + i];
-        strip_trailing_slashes(src);
 
         char dest_path[8192];
         if (dest_is_dir) {
@@ -616,9 +862,9 @@ int main(int argc, char *argv[]) {
 
         int res;
         if (opts.recursive) {
-            res = copy_recursive(src, dest_path, &opts);
+            res = copy_recursive(src, dest_path, &opts, prog_ptr);
         } else {
-            res = copy_file(src, dest_path, &opts);
+            res = copy_file(src, dest_path, &opts, prog_ptr);
         }
 
         if (res < 0) {

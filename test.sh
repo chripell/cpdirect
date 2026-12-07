@@ -209,4 +209,109 @@ else
 fi
 echo -e "${GREEN}Test 8 Passed: Ctrl-C handler works correctly.${NC}"
 
+echo -e "\n--- Test 9: Verbose Progress & ETA Output (-v) ---"
+v_src1="$TEST_DIR/v_src1.bin"
+v_dest1="$TEST_DIR/v_dest1.bin"
+v_out="$TEST_DIR/v_out.txt"
+v_norm="$TEST_DIR/v_norm.txt"
+dd if=/dev/urandom of="$v_src1" bs=1024 count=1024 status=none # 1MB file
+
+$CPDIRECT -v -b 64K "$v_src1" "$v_dest1" > "$v_out"
+assert_files_equal "$v_src1" "$v_dest1"
+tr '\r' '\n' < "$v_out" > "$v_norm"
+
+if ! grep -qF "[chunk 16/16, 100%, ETA 00:00]" "$v_norm"; then
+    echo -e "${RED}FAIL: Single-file verbose output missing final 100% ETA 00:00 line!${NC}"
+    cat "$v_norm"
+    exit 1
+fi
+if ! grep -qE "ETA [0-9]+:[0-9]{2}\]" "$v_norm"; then
+    echo -e "${RED}FAIL: Single-file verbose output missing numeric ETA!${NC}"
+    cat "$v_norm"
+    exit 1
+fi
+if grep -qF "total ETA" "$v_norm"; then
+    echo -e "${RED}FAIL: Single-file verbose output should not include 'total ETA'!${NC}"
+    cat "$v_norm"
+    exit 1
+fi
+
+v_m1="$TEST_DIR/v_multi1.bin"
+v_m2="$TEST_DIR/v_multi2.bin"
+v_m3="$TEST_DIR/v_multi3.bin"
+v_mdir="$TEST_DIR/v_multi_dest"
+mkdir -p "$v_mdir"
+dd if=/dev/urandom of="$v_m1" bs=1024 count=512 status=none
+dd if=/dev/urandom of="$v_m2" bs=1024 count=512 status=none
+dd if=/dev/urandom of="$v_m3" bs=1024 count=512 status=none
+
+$CPDIRECT -v -b 64K "$v_m1" "$v_m2" "$v_m3" "$v_mdir" > "$v_out"
+assert_files_equal "$v_m1" "$v_mdir/v_multi1.bin"
+assert_files_equal "$v_m2" "$v_mdir/v_multi2.bin"
+assert_files_equal "$v_m3" "$v_mdir/v_multi3.bin"
+tr '\r' '\n' < "$v_out" > "$v_norm"
+
+if ! grep -qE "ETA [0-9]+:[0-9]{2}, total ETA [0-9]+:[0-9]{2}\]" "$v_norm"; then
+    echo -e "${RED}FAIL: Multi-file verbose output missing numeric ETA and total ETA!${NC}"
+    cat "$v_norm"
+    exit 1
+fi
+last_line=$(awk 'NF { last = $0 } END { print last }' "$v_norm")
+if [[ "$last_line" != *"100%, ETA 00:00, total ETA 00:00]" ]]; then
+    echo -e "${RED}FAIL: Multi-file final progress line unexpected: $last_line${NC}"
+    exit 1
+fi
+
+v_cdir="$TEST_DIR/v_check_dest"
+mkdir -p "$v_cdir"
+$CPDIRECT -v -c -b 64K "$v_m1" "$v_m2" "$v_cdir" > "$v_out"
+assert_files_equal "$v_m1" "$v_cdir/v_multi1.bin"
+assert_files_equal "$v_m2" "$v_cdir/v_multi2.bin"
+tr '\r' '\n' < "$v_out" > "$v_norm"
+
+if ! grep -qE -e "-> .*ETA .*, total ETA " "$v_norm"; then
+    echo -e "${RED}FAIL: Multi-file -v -c output missing ETA/total ETA on copy pass!${NC}"
+    cat "$v_norm"
+    exit 1
+fi
+if ! grep -qE "verifying .*ETA .*, total ETA " "$v_norm"; then
+    echo -e "${RED}FAIL: Multi-file -v -c output missing ETA/total ETA on verify pass!${NC}"
+    cat "$v_norm"
+    exit 1
+fi
+last_line=$(awk 'NF { last = $0 } END { print last }' "$v_norm")
+if [[ "$last_line" != *"verifying "* ]] || [[ "$last_line" != *"100%, ETA 00:00, total ETA 00:00]" ]]; then
+    echo -e "${RED}FAIL: Multi-file -v -c final progress line unexpected: $last_line${NC}"
+    exit 1
+fi
+
+v_rsrc="$TEST_DIR/v_rec_src"
+v_rdest="$TEST_DIR/v_rec_dest"
+mkdir -p "$v_rsrc/sub"
+dd if=/dev/urandom of="$v_rsrc/a.bin" bs=1024 count=512 status=none
+dd if=/dev/urandom of="$v_rsrc/sub/b.bin" bs=1024 count=512 status=none
+touch "$v_rsrc/empty.bin"
+ln -s "a.bin" "$v_rsrc/link_a"
+
+$CPDIRECT -v -r -b 64K "$v_rsrc" "$v_rdest" > "$v_out"
+assert_files_equal "$v_rsrc/a.bin" "$v_rdest/a.bin"
+assert_files_equal "$v_rsrc/sub/b.bin" "$v_rdest/sub/b.bin"
+assert_files_equal "$v_rsrc/empty.bin" "$v_rdest/empty.bin"
+if [ ! -L "$v_rdest/link_a" ] || [ "$(readlink "$v_rdest/link_a")" != "a.bin" ]; then
+    echo -e "${RED}FAIL: Recursive -v copy did not preserve symlink!${NC}"
+    exit 1
+fi
+tr '\r' '\n' < "$v_out" > "$v_norm"
+if ! grep -qF "total ETA" "$v_norm"; then
+    echo -e "${RED}FAIL: Recursive multi-file -v output missing 'total ETA'!${NC}"
+    cat "$v_norm"
+    exit 1
+fi
+last_line=$(awk 'NF { last = $0 } END { print last }' "$v_norm")
+if [[ "$last_line" != *"ETA 00:00, total ETA 00:00]" ]]; then
+    echo -e "${RED}FAIL: Recursive multi-file -v final progress line unexpected: $last_line${NC}"
+    exit 1
+fi
+echo -e "${GREEN}Test 9 Passed: Verbose ETA and total ETA output works correctly.${NC}"
+
 echo -e "\n${GREEN}ALL TESTS PASSED SUCCESSFULLY!${NC}"

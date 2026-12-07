@@ -133,7 +133,11 @@ Enable automatic write correction (implies `-c`).
 
 ### `-v`
 Enable verbose output.
-* Prints real-time file copy progress showing chunks and percentages.
+* Prints real-time file copy and verification progress showing chunks,
+  percentages, and estimated time remaining (`ETA`) for the current file.
+* When multiple regular files are copied (via multiple source operands or `-r`),
+  pre-scans the sources and also displays overall estimated time remaining
+  (`total ETA`) across all files.
 * Emits warnings if write retries occur under the error-correction flag (`-C`).
 
 ### `-a`
@@ -177,8 +181,8 @@ make clean
 An automated Bash test suite is included in `test.sh`. It compiles the binary,
 sets up temporary files of varying sizes (from 0 bytes to 3MB), and tests custom
 chunk sizes, verification `-c`, error-correction `-C` (using a simulated
-bit-flip corruption mode), attribute preservation `-a`, and recursive folder
-structure reproduction `-r`.
+bit-flip corruption mode), attribute preservation `-a`, recursive folder
+structure reproduction `-r`, and verbose progress/ETA output `-v`.
 
 Run the tests using:
 
